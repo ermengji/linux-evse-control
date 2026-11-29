@@ -1,0 +1,22 @@
+# 忽略CMake生成的构建目录
+build/
+
+# 忽略编译器生成的目标文件和程序库
+*.o
+*.a
+*.so
+
+# 忽略运行过程中产生的数据库文件
+*.db
+*.sqlite
+*.sqlite3
+
+# 忽略运行日志
+*.log
+
+# 忽略编辑器的本地配置
+.vscode/
+.idea/
+
+# 忽略CMake生成的编译命令数据库
+compile_commands.json
