@@ -15,6 +15,15 @@ add_library(
     src/billing_engine.cpp
     src/charger_controller.cpp
     src/json_command_codec.cpp
+    src/command_processor.cpp
+    src/unix_socket_server.cpp
+
+)
+
+find_package(
+    Python3
+    REQUIRED
+    COMPONENTS Interpreter
 )
 
 target_include_directories(
@@ -125,4 +134,94 @@ target_compile_options(
 add_test(
     NAME json_command_codec_core
     COMMAND json_command_codec_test
+)
+add_executable(
+    command_processor_test
+    tests/command_processor_test.cpp
+)
+
+target_link_libraries(
+    command_processor_test
+    PRIVATE
+    charger_core
+)
+
+target_compile_options(
+    command_processor_test
+    PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+
+add_test(
+    NAME command_processor_core
+    COMMAND command_processor_test
+)
+
+add_executable(
+    evse_controller
+    src/main.cpp
+)
+
+target_link_libraries(
+    evse_controller
+    PRIVATE
+    charger_core
+)
+
+target_compile_options(
+    evse_controller
+    PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+add_test(
+    NAME cli_integration
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py
+        $<TARGET_FILE:evse_controller>
+)
+
+add_executable(
+    evse_socket_server
+    src/socket_main.cpp
+)
+
+target_link_libraries(
+    evse_socket_server
+    PRIVATE
+    charger_core
+)
+
+target_compile_options(
+    evse_socket_server
+    PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+
+add_test(
+    NAME unix_socket_integration
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_unix_socket.py
+        $<TARGET_FILE:evse_socket_server>
+)
+
+set_tests_properties(
+    unix_socket_integration
+    PROPERTIES
+    TIMEOUT 10
+)
+
+add_test(
+    NAME unix_socket_multi_client
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_unix_socket_multi_client.py
+        $<TARGET_FILE:evse_socket_server>
 )
