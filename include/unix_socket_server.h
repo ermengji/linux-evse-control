@@ -28,14 +28,17 @@ private:
     void queueResponse(int clientFd,std::string response);
     bool handleClientWritable(int clientFd);
     void updataClientEvents(int clientFd);
+    void setupSignalHandling();
+    void handleSignalEvent();
 
-   
     static void setNonBlocking(
         int fileDescriptor
     );
 
     int listenFd_{-1};
     int epollFd_{-1};
+    int signalFd_{-1};
+    bool running_{true};
     std::unordered_map<int,std::string> clientInPutBuffers_;//保存每个客户端的输入缓冲区
     std::unordered_map<int,std::string> clientOutputBuffers_;
     std::string socketPath_;

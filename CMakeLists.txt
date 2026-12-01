@@ -225,3 +225,10 @@ add_test(
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_unix_socket_multi_client.py
         $<TARGET_FILE:evse_socket_server>
 )
+add_test(
+    NAME graceful_shutdown
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_graceful_shutdown.py
+        $<TARGET_FILE:evse_socket_server>
+)

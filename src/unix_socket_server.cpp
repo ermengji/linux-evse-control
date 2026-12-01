@@ -9,6 +9,8 @@
 #include <unistd.h>
 #include <fcntl.h> // 使用fcntl、F_GETFL、F_SETFL和O_NONBLOCK
 #include <sys/epoll.h> // 使用epoll_create1、epoll_ctl和epoll_event
+#include <csignal> // 提供SIGINT、SIGTERM和sigprocmask等信号接口
+#include <sys/signalfd.h> // 提供signalfd和signalfd_siginfo
 
 namespace evse { 
 
@@ -102,13 +104,90 @@ UnixSocketServer::UnixSocketServer( std::string socketPath ) :socketPath_(std::m
         ::unlink(socketPath_.c_str());
 
         throw std::runtime_error(message);    }
+        setupSignalHandling();
 } 
+
+void UnixSocketServer::setupSignalHandling(){
+    sigset_t signalMask{};
+    if(::sigemptyset(&signalMask) < 0){
+        const std::string message =std::string("sigemeptyset failed: ") + std::strerror(errno);
+        throw std::runtime_error(message);
+    }
+    if(::sigaddset(&signalMask,SIGINT) < 0){
+        const std::string message = std::string("sigaddset SIGINT failed: ")+ std::strerror(errno);
+        throw std::runtime_error(message);
+    }
+    if(::sigaddset(&signalMask,SIGTERM) <0){
+        const std::string message =std::string("sigaddset SIGTERM failed: ")+ std::strerror(errno);
+        throw std::runtime_error(message);
+    }
+    if(::sigprocmask(SIG_BLOCK,&signalMask,nullptr) < 0){
+        const std::string message = std::string("failed: ")+std::strerror(errno);
+        throw std::runtime_error(message);
+    }
+    signalFd_=::signalfd(-1,&signalMask,SFD_NONBLOCK | SFD_CLOEXEC);
+    if(signalFd_ <0){
+        const std::string message = std::string("failed: ")+std::strerror(errno);
+        throw std::runtime_error(message);
+    }
+    epoll_event signalEvent{};
+    signalEvent.events = EPOLLIN;
+    signalEvent.data.fd =signalFd_;
+
+    const int controlResult =::epoll_ctl(
+        epollFd_,
+        EPOLL_CTL_ADD,
+        signalFd_,
+        &signalEvent
+    );
+    if(controlResult < 0){
+        const int controlError = errno;
+        ::close(signalFd_);
+        signalFd_=-1;
+        const std::string message=std::string("epoll_ctl add signalfd failed: ") +
+            std::strerror(controlError);
+            throw std::runtime_error(message);
+    }
+}
+
+void UnixSocketServer::handleSignalEvent(){
+    while(true){
+        signalfd_siginfo signalInfo{};
+        const ssize_t bytesRead =::read(
+            signalFd_,&signalInfo,sizeof(signalInfo)
+        );
+        if(bytesRead == static_cast<ssize_t>(sizeof(signalInfo))){
+            if(signalInfo.ssi_signo == SIGINT || signalInfo.ssi_signo == SIGTERM){
+                running_ = false;
+                return;
+            }
+            continue;
+        }
+        if(bytesRead < 0){
+            const int readError = errno;
+            if(readError == EINTR){
+                continue;
+            }
+            if(readError == EAGAIN || readError ==EWOULDBLOCK){
+                return;
+            }
+            const std::string message = std::string("read signalfd failed:")+std::strerror(errno);
+            throw std::runtime_error(message);
+        }
+        throw std::runtime_error("short read from signalfe");
+    }
+}
 
 UnixSocketServer::~UnixSocketServer() { 
     for(const auto &clientEntry : clientInPutBuffers_){
         ::close(clientEntry.first);
     }
     clientInPutBuffers_.clear();
+    clientOutputBuffers_.clear();
+    if(signalFd_ >= 0){
+        ::close(signalFd_);
+        signalFd_ =-1;
+    }
     if(epollFd_ >= 0){
         ::close(epollFd_);
         epollFd_=-1;
@@ -294,9 +373,10 @@ void UnixSocketServer::closeClient(int clientFd){
 }
 
 void UnixSocketServer::serve(CommandProcessor &processor){
+    running_ = true;
     setNonBlocking(listenFd_);
     std::array<epoll_event,64> readyEvents{};
-    while(true){
+    while(running_){
         const int readyCount = ::epoll_wait(epollFd_,readyEvents.data(),static_cast<int>(readyEvents.size()),-1);
         if(readyCount <0){
             if(errno == EINTR){continue;}
@@ -306,6 +386,18 @@ void UnixSocketServer::serve(CommandProcessor &processor){
             const epoll_event &event = readyEvents[static_cast<std::size_t>(index)];
             const int fileDescriptor = event.data.fd;
             const std::uint32_t eventFlags =event.events;
+            if(fileDescriptor == signalFd_){
+                if((eventFlags &(EPOLLERR | EPOLLHUP)) != 0U){
+                    throw std::runtime_error("signalfd event failed");
+                }
+                if((eventFlags & EPOLLIN ) != 0U){
+                    handleSignalEvent();
+                }
+                if(!running_){
+                    break;
+                }
+                continue;
+            }
             if(fileDescriptor == listenFd_){
                 if((eventFlags & EPOLLIN) !=0U){
 
