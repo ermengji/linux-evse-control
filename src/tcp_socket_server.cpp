@@ -215,149 +215,173 @@ TcpSocketServer::~TcpSocketServer() {
 }
 
 
-bool TcpSocketServer::handleClientReadable( // 处理TCP客户端发送过来的请求
-    int clientFd, // 当前TCP客户端fd
-    CommandProcessor &processor // 业务命令处理器
-) {
-    auto bufferIterator = clientInputBuffers_.find(clientFd); // 查找客户端输入缓冲区
 
-    if (bufferIterator == clientInputBuffers_.end()) { // 客户端没有对应缓冲区
-        return false; // 通知事件循环关闭该客户端
+bool TcpSocketServer::handleClientReadable(
+    int clientFd,
+    CommandProcessor &processor
+) {
+    auto bufferIterator = clientInputBuffers_.find(clientFd);
+
+    if (bufferIterator == clientInputBuffers_.end()) {
+        return false;
     }
 
-    std::string &pendingInput = bufferIterator->second; // 引用当前客户端输入缓冲区
+    std::string &pendingInput = bufferIterator->second;
+    std::array<char, 4096> readBuffer{};
 
-    std::array<char, 4096> readBuffer{}; // 创建临时读取缓冲区
-
-    while (true) { // 循环读取，直到当前socket暂时没有更多数据
-        const ssize_t bytesRead = ::read( // 从TCP客户端读取字节
-            clientFd, // 当前客户端fd
-            readBuffer.data(), // 临时缓冲区地址
-            readBuffer.size() // 临时缓冲区容量
+    while (true) {
+        const ssize_t bytesRead = ::read(
+            clientFd,
+            readBuffer.data(),
+            readBuffer.size()
         );
 
-        if (bytesRead > 0) { // 成功读取到数据
-            pendingInput.append( // 将新数据追加到客户端输入缓冲区
-                readBuffer.data(), // 新数据起始地址
-                static_cast<std::size_t>(bytesRead) // 新数据实际长度
+        if (bytesRead > 0) {
+            pendingInput.append(
+                readBuffer.data(),
+                static_cast<std::size_t>(bytesRead)
             );
 
-            while (true) { // 一次读取可能包含多条JSON
+            while (true) {
                 const std::size_t newlinePosition =
-                    pendingInput.find('\n'); // 查找一条消息的换行边界
+                    pendingInput.find('\n');
 
-                if (newlinePosition == std::string::npos) { // 还没有完整的一行
-                    break; // 等待下一次读取补齐消息
+                if (newlinePosition == std::string::npos) {
+                    break;
                 }
 
                 std::string requestText =
-                    pendingInput.substr(0, newlinePosition); // 取出一条完整请求
+                    pendingInput.substr(0, newlinePosition);
 
                 pendingInput.erase(
                     0,
                     newlinePosition + 1
-                ); // 从输入缓冲区删除已经取出的请求
+                );
 
                 if (!requestText.empty() &&
-                    requestText.back() == '\r') { // 兼容Windows换行符\r\n
-                    requestText.pop_back(); // 删除末尾回车符
+                    requestText.back() == '\r') {
+                    requestText.pop_back();
                 }
 
-                if (requestText.empty()) { // 忽略空行
-                    continue; // 继续处理下一条消息
+                if (requestText.empty()) {
+                    continue;
                 }
 
-                workerPool_.submit([this,clientFd,requestText,&processor]{
-                    std::string responseText = processor.process(requestText);
-                    responseText.push_back('\n');
-                    {
-                        std::lock_guard<std::mutex> lock (completedTasksMutex_);
-                        completedTasks_.push(CompletedTask{clientFd,std::move(responseText)});
+                workerPool_.submit(
+                    [this, clientFd, requestText, &processor] {
+                        std::string responseText;
+
+                        try {
+                            responseText = processor.process(requestText);
+                        } catch (const std::exception &exception) {
+                            responseText =
+                                std::string("{\"success\":false,\"message\":\"") +
+                                exception.what() +
+                                "\"}";
+                        } catch (...) {
+                            responseText =
+                                "{\"success\":false,\"message\":\"unknown worker error\"}";
+                        }
+
+                        responseText.push_back('\n');
+
+                        {
+                            std::lock_guard<std::mutex> lock(
+                                completedTasksMutex_
+                            );
+
+                            completedTasks_.push(
+                                CompletedTask{
+                                    clientFd,
+                                    std::move(responseText)
+                                }
+                            );
+                        }
+
+                        const std::uint64_t notification = 1;
+
+                        const ssize_t bytesWritten = ::write(
+                            completionEventFd_,
+                            &notification,
+                            sizeof(notification)
+                        );
+
+                        (void)bytesWritten;
                     }
+                );
+            }
 
-                    const std::uint64_t notification = 1;
-                    const ssize_t bytesWritten =::write(
-                        completionEventFd_,
-                        &notification,
-                        sizeof(notification)
-                    );
-                    (void)bytesWritten;
-
-                });
-
-            continue; // 继续读取当前客户端剩余数据
+            continue;
         }
 
-        if (bytesRead == 0) { // 对端正常关闭连接
-            return false; // 通知事件循环清理客户端
+        if (bytesRead == 0) {
+            return false;
         }
 
-        const int readError = errno; // 保存read失败时的错误码
+        const int readError = errno;
 
-        if (readError == EINTR) { // read被信号中断
-            continue; // 重新读取
+        if (readError == EINTR) {
+            continue;
         }
 
         if (readError == EAGAIN ||
-            readError == EWOULDBLOCK) { // 当前数据已经读取完
-            return true; // 客户端仍然可以继续使用
+            readError == EWOULDBLOCK) {
+            return true;
         }
 
-        return false; // 其他读取错误表示连接不可继续使用
+        return false;
     }
 }
-}
 
 
-bool TcpSocketServer::handleClientWritable(int clientFd) { // 处理TCP客户端可写事件
+bool TcpSocketServer::handleClientWritable(int clientFd) {
     auto outputIterator =
-        clientOutputBuffers_.find(clientFd); // 查找客户端输出缓冲区
+        clientOutputBuffers_.find(clientFd);
 
-    if (outputIterator == clientOutputBuffers_.end()) { // 客户端不存在
-        return false; // 通知事件循环关闭客户端
+    if (outputIterator == clientOutputBuffers_.end()) {
+        return false;
     }
 
     std::string &outputBuffer =
-        outputIterator->second; 
+        outputIterator->second;
 
-    while (!outputBuffer.empty()) { // 只要还有数据没有发送就继续
-        const ssize_t bytesWritten = ::send( // 向TCP客户端发送数据
-            clientFd, // 当前客户端fd
-            outputBuffer.data(), // 待发送数据的起始地址
-            outputBuffer.size(), // 待发送数据长度
-            MSG_NOSIGNAL // 防止客户端断开时SIGPIPE终止进程
+    while (!outputBuffer.empty()) {
+        const ssize_t bytesWritten = ::send(
+            clientFd,
+            outputBuffer.data(),
+            outputBuffer.size(),
+            MSG_NOSIGNAL
         );
 
-        if (bytesWritten > 0) { // 成功发送了一部分或全部数据
-            outputBuffer.erase( // 删除已经发送的数据
-                0, // 从字符串开头删除
-                static_cast<std::size_t>(bytesWritten) // 删除实际发送的字节数
+        if (bytesWritten > 0) {
+            outputBuffer.erase(
+                0,
+                static_cast<std::size_t>(bytesWritten)
             );
 
-            continue; // 检查是否还有剩余数据
+            continue;
         }
 
-        if (bytesWritten == 0) { // 没有发送任何数据
-            return false; // 认为连接无法继续使用
+        if (bytesWritten == 0) {
+            return false;
         }
 
-        const int writeError = errno; // 保存send失败时的错误码
+        const int writeError = errno;
 
-        if (writeError == EINTR) { // send被信号中断
-            continue; // 重新尝试发送
+        if (writeError == EINTR) {
+            continue;
         }
 
         if (writeError == EAGAIN ||
-            writeError == EWOULDBLOCK) { // 发送缓冲区暂时已满
-            return true; // 保留剩余数据，等待下一次EPOLLOUT
+            writeError == EWOULDBLOCK) {
+            return true;
         }
 
-        return false; // 其他错误表示客户端不可继续使用
+        return false;
     }
 
-    updateClientEvents(clientFd); // 数据全部发完，取消EPOLLOUT监听
-
-    return true; // TCP客户端连接仍然有效
+    updateClientEvents(clientFd);
+    return true;
 }
 
 void TcpSocketServer::queueResponse( // 保存TCP客户端待发送的响应
@@ -527,37 +551,48 @@ void TcpSocketServer::serve(CommandProcessor &processor) { // 启动TCP服务器
             const std::uint32_t eventFlags = event.events; // 取得事件标志
 
 
-            if(fileDescriptor == completionEventFd_){
-                std::uint64_t notificationCount =0;
-                while(::read(
-                    completionEventFd_,
-                    &notificationCount,
-                    sizeof(notificationCount)
-                )>0){
+if (fileDescriptor == completionEventFd_) {
+    std::uint64_t notificationCount = 0;
 
-                }
-                while(true){
-                    CompletedTask completedTask{-1,{}};
-                    {
-                        std::lock_guard<std::mutex> lock(completedTasksMutex_);
-                        if(completedTasks_.empty()){
-                            break;
-                        }
-                        completedTask = std::move(completedTasks_.front());
-                        completedTasks_.pop();
-                    }
-                    if(clientOutputBuffers_.find(completedTask.clientFd) == 
-                clientOutputBuffers_.end()){
-                    continue;
-                }
-                queueResponse(
-                    completedTask.clientFd,
-                    std::move(completedTask.response)
-                );
-                }
-                continue;
+    while (::read(
+               completionEventFd_,
+               &notificationCount,
+               sizeof(notificationCount)
+           ) > 0) {
+    }
+
+    while (true) {
+        CompletedTask completedTask{-1, {}};
+
+        {
+            std::lock_guard<std::mutex> lock(
+                completedTasksMutex_
+            );
+
+            if (completedTasks_.empty()) {
+                break;
             }
-   
+
+            completedTask =
+                std::move(completedTasks_.front());
+
+            completedTasks_.pop();
+        }
+
+        if (clientOutputBuffers_.find(
+                completedTask.clientFd
+            ) == clientOutputBuffers_.end()) {
+            continue;
+        }
+
+        queueResponse(
+            completedTask.clientFd,
+            std::move(completedTask.response)
+        );
+    }
+
+    continue;
+}
 
             if (fileDescriptor == listenFd_) { // 当前事件来自TCP监听socket
                 if ((eventFlags & (EPOLLERR | EPOLLHUP)) != 0U) { // 监听socket发生错误

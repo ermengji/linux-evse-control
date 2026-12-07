@@ -37,6 +37,38 @@ def send_command(client, command):
     line, _, _ = buffer.partition(b"\n")
     return json.loads(line.decode())
 
+def test_multiple_clients():
+    first_client = connect_with_retry()
+    second_client = connect_with_retry()
+
+    try:
+        first_client.sendall(
+            (json.dumps({"action": "plug_in"}) + "\n").encode()
+        )
+
+        second_client.sendall(
+            (json.dumps({"action": "plug_in"}) + "\n").encode()
+        )
+
+        first_response = json.loads(
+            first_client.recv(4096).split(b"\n", 1)[0].decode()
+        )
+
+        second_response = json.loads(
+            second_client.recv(4096).split(b"\n", 1)[0].decode()
+        )
+
+        assert first_response["success"] != second_response["success"]
+
+        first_client.sendall(
+            (json.dumps({"action": "unplug"}) + "\n").encode()
+        )
+
+        first_client.recv(4096)
+
+    finally:
+        first_client.close()
+        second_client.close()
 
 def main():
     if len(sys.argv) != 2:
@@ -54,6 +86,7 @@ def main():
     try:
         client = connect_with_retry()
 
+        test_multiple_clients()
         plug_response = send_command(
             client,
             {"action": "plug_in"},
