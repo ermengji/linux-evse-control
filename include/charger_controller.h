@@ -2,6 +2,7 @@
 #include "charger_service.h"
 #include <optional>
 #include <string>
+#include <mutex> // 提供std::mutex
 namespace evse{
     enum class CommandType {
         PlugIn,
@@ -23,13 +24,17 @@ namespace evse{
         ChargerSnapshot snapshot;
         std::optional<ChargingRecord> completedRecord;
     };
+    class SqliteStore;
+    
     class ChargerController{
         public:
-        explicit ChargerController(int gunId);
+        explicit ChargerController(int gunId,SqliteStore *store = nullptr);
         ControllerResponse handleCommand(const ControllerCommand &command);
         ControllerResponse handleMeterData(const BillingInput &input);
         const ChargerSnapshot &snapshot() const noexcept;
         private:
+        std::mutex mutex_; // 保护当前充电枪的业务状态
+        SqliteStore *store_{nullptr};
         ControllerResponse makeResponse(const OperationResult &result) const;
         ChargerService service_;
     };
