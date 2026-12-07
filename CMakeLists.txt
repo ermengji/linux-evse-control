@@ -17,6 +17,8 @@ add_library(
     src/json_command_codec.cpp
     src/command_processor.cpp
     src/unix_socket_server.cpp
+    src/sqlite_store.cpp
+    src/tcp_socket_server.cpp
 
 )
 
@@ -25,6 +27,7 @@ find_package(
     REQUIRED
     COMPONENTS Interpreter
 )
+find_package(SQLite3 REQUIRED)
 
 target_include_directories(
     charger_core
@@ -49,8 +52,13 @@ target_link_libraries(
     charger_service_test
     PRIVATE
     charger_core
-)
 
+)
+target_link_libraries(
+    charger_core
+    PUBLIC
+        SQLite::SQLite3
+)
 target_compile_options(
     charger_service_test
     PRIVATE
@@ -204,6 +212,35 @@ target_compile_options(
     -Wpedantic
 )
 
+add_executable(
+    evse_tcp_server
+    src/tcp_main.cpp
+)
+
+target_link_libraries(
+    evse_tcp_server
+    PRIVATE
+        charger_core
+        SQLite::SQLite3
+)
+
+add_executable(
+    sqlite_store_test
+    tests/sqlite_store_test.cpp
+)
+
+target_link_libraries(
+    sqlite_store_test
+    PRIVATE
+        charger_core
+        SQLite::SQLite3
+)
+
+add_test(
+    NAME sqlite_store_core
+    COMMAND sqlite_store_test
+)
+
 add_test(
     NAME unix_socket_integration
     COMMAND
@@ -231,4 +268,37 @@ add_test(
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_graceful_shutdown.py
         $<TARGET_FILE:evse_socket_server>
+)
+
+add_executable(
+    controller_persistence_test
+    tests/controller_persistence_test.cpp
+)
+
+target_link_libraries(
+    controller_persistence_test
+    PRIVATE
+        charger_core
+        SQLite::SQLite3
+)
+
+add_test(
+    NAME controller_persistence_core
+    COMMAND controller_persistence_test
+)
+
+add_test(
+    NAME socket_sqlite_integration
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_socket_sqlite.py
+        $<TARGET_FILE:evse_socket_server>
+)
+
+add_test(
+    NAME tcp_socket_integration
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tcp_socket.py
+        $<TARGET_FILE:evse_tcp_server>
 )

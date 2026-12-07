@@ -1,0 +1,518 @@
+#include "tcp_socket_server.h" // 引入TCP服务器类声明
+
+#include <arpa/inet.h> // 提供inet_pton，将字符串IP转换成二进制地址
+#include <cerrno> // 提供errno
+#include <cstring> // 提供std::strerror
+#include <fcntl.h> // 提供fcntl和非阻塞标志
+#include <netinet/in.h> // 提供sockaddr_in和IPPROTO_TCP
+#include <stdexcept> // 提供标准异常类型
+#include <sys/epoll.h> // 提供epoll相关接口
+#include <sys/socket.h> // 提供socket、setsockopt、bind、listen
+#include <unistd.h> // 提供close
+#include <array> // 使用std::array
+#include <cstdint> // 使用std::uint32_t
+
+namespace evse { // 项目命名空间开始
+
+TcpSocketServer::TcpSocketServer( // 创建TCP监听服务器
+    std::string address, // 接收监听IP地址
+    int port // 接收监听端口
+)
+    : address_(std::move(address)), // 移动保存IP地址
+      port_(port) { // 保存端口号
+    if (address_.empty()) {
+        throw std::invalid_argument("TCP address must not be empty"); 
+    }
+
+    if (port_ <= 0 || port_ > 65535) { 
+        throw std::invalid_argument("TCP port must be between 1 and 65535"); 
+    }
+
+    listenFd_ = ::socket( // 创建TCP IPv4监听socket
+        AF_INET, // 使用IPv4地址族
+        SOCK_STREAM, // 使用面向连接的字节流
+        0 // 让系统选择默认TCP协议
+    );
+
+    if (listenFd_ < 0) { 
+        throw std::runtime_error( 
+            std::string("create TCP socket failed: ") + 
+            std::strerror(errno)
+        );
+    }
+
+    const int reuseAddress = 1; // 设置允许复用本地地址
+
+    if (::setsockopt( // 修改TCP监听socket选项
+            listenFd_, // 要配置的socket
+            SOL_SOCKET, // 通用socket选项层
+            SO_REUSEADDR, // 允许程序重启后快速重新绑定端口
+            &reuseAddress, // 选项值地址
+            sizeof(reuseAddress) // 选项值大小
+        ) < 0) { 
+        const std::string message = 
+            std::string("set SO_REUSEADDR failed: ") + 
+            std::strerror(errno); 
+        ::close(listenFd_); 
+        listenFd_ = -1; 
+
+        throw std::runtime_error(message); 
+    }
+
+    sockaddr_in serverAddress{}; // 创建并清零IPv4地址结构体
+    serverAddress.sin_family = AF_INET; // 指定地址族为IPv4
+    serverAddress.sin_port = ::htons( // 将主机字节序端口转换为网络字节序
+        static_cast<std::uint16_t>(port_) // 将端口转换成16位无符号整数
+    );
+
+    const int convertResult = ::inet_pton( // 将字符串IP转换成二进制IP
+        AF_INET, // 指定输入地址为IPv4
+        address_.c_str(), // 输入字符串地址
+        &serverAddress.sin_addr // 输出二进制地址
+    );
+
+    if (convertResult != 1) { 
+        ::close(listenFd_); 
+        listenFd_ = -1; 
+
+        throw std::invalid_argument("invalid TCP IPv4 address"); 
+    }
+
+    if (::bind( // 将socket绑定到指定IP和端口
+            listenFd_, // TCP监听socket
+            reinterpret_cast<const sockaddr *>(&serverAddress), // 转换地址结构体指针类型
+            sizeof(serverAddress) // 地址结构体大小
+        ) < 0) { 
+        const std::string message = 
+            std::string("bind TCP socket failed: ") +
+            std::strerror(errno); 
+
+        ::close(listenFd_);
+        listenFd_ = -1; 
+
+        throw std::runtime_error(message); 
+    }
+
+    if (::listen(listenFd_, SOMAXCONN) < 0) { // 将socket设置为监听状态
+        const std::string message = 
+            std::string("listen TCP socket failed: ") + 
+            std::strerror(errno); 
+
+        ::close(listenFd_); 
+        listenFd_ = -1; 
+
+        throw std::runtime_error(message); 
+    }
+
+    const int currentFlags = ::fcntl( // 读取监听socket当前文件状态标志
+        listenFd_, // 要读取的socket
+        F_GETFL, // 获取文件状态标志
+        0 // 该参数对F_GETFL无效
+    );
+
+    if (currentFlags < 0 || // 检查读取标志是否失败
+        ::fcntl(listenFd_, F_SETFL, currentFlags | O_NONBLOCK) < 0) { // 增加非阻塞标志
+        const std::string message = 
+            std::string("set TCP socket nonblocking failed: ") + 
+            std::strerror(errno); 
+        ::close(listenFd_); 
+        listenFd_ = -1; 
+        throw std::runtime_error(message); // 抛出非阻塞设置异常
+    }
+
+    epollFd_ = ::epoll_create1(EPOLL_CLOEXEC); // 创建epoll实例
+
+    if (epollFd_ < 0) { 
+        const std::string message = 
+            std::string("create TCP epoll failed: ") +
+            std::strerror(errno); 
+
+        ::close(listenFd_); 
+        listenFd_ = -1; 
+
+        throw std::runtime_error(message); 
+    }
+
+    epoll_event listenEvent{}; // 创建并清零监听事件结构体
+    listenEvent.events = EPOLLIN; // 监听新连接到达事件
+    listenEvent.data.fd = listenFd_; // 记录监听socket的fd
+
+    if (::epoll_ctl( // 将TCP监听socket加入epoll
+            epollFd_, // 当前epoll实例
+            EPOLL_CTL_ADD, // 添加fd
+            listenFd_, // 要监听的TCP监听fd
+            &listenEvent // 事件配置
+        ) < 0) { 
+        const std::string message = 
+            std::string("add TCP listen socket to epoll failed: ") + 
+            std::strerror(errno); 
+
+        ::close(epollFd_); 
+        epollFd_ = -1; 
+
+        ::close(listenFd_); 
+        listenFd_ = -1; 
+
+        throw std::runtime_error(message); 
+    }
+}
+TcpSocketServer::~TcpSocketServer() { // 释放TCP服务器拥有的系统资源
+    for(const auto &clientEntry :clientInputBuffers_){
+        clientInputBuffers_.clear();
+        clientOutputBuffers_.clear();
+        if (epollFd_ >= 0) { // 检查epoll实例是否有效
+        ::close(epollFd_); // 关闭epoll文件描述符
+        epollFd_ = -1; // 标记epoll已经关闭
+    }
+
+    if (listenFd_ >= 0) { // 检查TCP监听socket是否有效
+        ::close(listenFd_); // 关闭TCP监听socket
+        listenFd_ = -1; // 标记监听socket已经关闭
+    }
+    }
+    
+}
+
+
+bool TcpSocketServer::handleClientReadable( // 处理TCP客户端发送过来的请求
+    int clientFd, // 当前TCP客户端fd
+    CommandProcessor &processor // 业务命令处理器
+) {
+    auto bufferIterator = clientInputBuffers_.find(clientFd); // 查找客户端输入缓冲区
+
+    if (bufferIterator == clientInputBuffers_.end()) { // 客户端没有对应缓冲区
+        return false; // 通知事件循环关闭该客户端
+    }
+
+    std::string &pendingInput = bufferIterator->second; // 引用当前客户端输入缓冲区
+
+    std::array<char, 4096> readBuffer{}; // 创建临时读取缓冲区
+
+    while (true) { // 循环读取，直到当前socket暂时没有更多数据
+        const ssize_t bytesRead = ::read( // 从TCP客户端读取字节
+            clientFd, // 当前客户端fd
+            readBuffer.data(), // 临时缓冲区地址
+            readBuffer.size() // 临时缓冲区容量
+        );
+
+        if (bytesRead > 0) { // 成功读取到数据
+            pendingInput.append( // 将新数据追加到客户端输入缓冲区
+                readBuffer.data(), // 新数据起始地址
+                static_cast<std::size_t>(bytesRead) // 新数据实际长度
+            );
+
+            while (true) { // 一次读取可能包含多条JSON
+                const std::size_t newlinePosition =
+                    pendingInput.find('\n'); // 查找一条消息的换行边界
+
+                if (newlinePosition == std::string::npos) { // 还没有完整的一行
+                    break; // 等待下一次读取补齐消息
+                }
+
+                std::string requestText =
+                    pendingInput.substr(0, newlinePosition); // 取出一条完整请求
+
+                pendingInput.erase(
+                    0,
+                    newlinePosition + 1
+                ); // 从输入缓冲区删除已经取出的请求
+
+                if (!requestText.empty() &&
+                    requestText.back() == '\r') { // 兼容Windows换行符\r\n
+                    requestText.pop_back(); // 删除末尾回车符
+                }
+
+                if (requestText.empty()) { // 忽略空行
+                    continue; // 继续处理下一条消息
+                }
+
+                std::string responseText =
+                    processor.process(requestText); // 交给业务处理器生成JSON响应
+
+                responseText.push_back('\n'); // 为响应添加协议换行符
+
+                queueResponse(
+                    clientFd,
+                    std::move(responseText)
+                ); // 将响应放入输出缓冲区
+            }
+
+            continue; // 继续读取当前客户端剩余数据
+        }
+
+        if (bytesRead == 0) { // 对端正常关闭连接
+            return false; // 通知事件循环清理客户端
+        }
+
+        const int readError = errno; // 保存read失败时的错误码
+
+        if (readError == EINTR) { // read被信号中断
+            continue; // 重新读取
+        }
+
+        if (readError == EAGAIN ||
+            readError == EWOULDBLOCK) { // 当前数据已经读取完
+            return true; // 客户端仍然可以继续使用
+        }
+
+        return false; // 其他读取错误表示连接不可继续使用
+    }
+}
+
+
+bool TcpSocketServer::handleClientWritable(int clientFd) { // 处理TCP客户端可写事件
+    auto outputIterator =
+        clientOutputBuffers_.find(clientFd); // 查找客户端输出缓冲区
+
+    if (outputIterator == clientOutputBuffers_.end()) { // 客户端不存在
+        return false; // 通知事件循环关闭客户端
+    }
+
+    std::string &outputBuffer =
+        outputIterator->second; 
+
+    while (!outputBuffer.empty()) { // 只要还有数据没有发送就继续
+        const ssize_t bytesWritten = ::send( // 向TCP客户端发送数据
+            clientFd, // 当前客户端fd
+            outputBuffer.data(), // 待发送数据的起始地址
+            outputBuffer.size(), // 待发送数据长度
+            MSG_NOSIGNAL // 防止客户端断开时SIGPIPE终止进程
+        );
+
+        if (bytesWritten > 0) { // 成功发送了一部分或全部数据
+            outputBuffer.erase( // 删除已经发送的数据
+                0, // 从字符串开头删除
+                static_cast<std::size_t>(bytesWritten) // 删除实际发送的字节数
+            );
+
+            continue; // 检查是否还有剩余数据
+        }
+
+        if (bytesWritten == 0) { // 没有发送任何数据
+            return false; // 认为连接无法继续使用
+        }
+
+        const int writeError = errno; // 保存send失败时的错误码
+
+        if (writeError == EINTR) { // send被信号中断
+            continue; // 重新尝试发送
+        }
+
+        if (writeError == EAGAIN ||
+            writeError == EWOULDBLOCK) { // 发送缓冲区暂时已满
+            return true; // 保留剩余数据，等待下一次EPOLLOUT
+        }
+
+        return false; // 其他错误表示客户端不可继续使用
+    }
+
+    updateClientEvents(clientFd); // 数据全部发完，取消EPOLLOUT监听
+
+    return true; // TCP客户端连接仍然有效
+}
+
+void TcpSocketServer::queueResponse( // 保存TCP客户端待发送的响应
+    int clientFd, // 当前TCP客户端fd
+    std::string response // 完整JSON响应
+) {
+    auto outputIterator =
+        clientOutputBuffers_.find(clientFd); // 查找客户端输出缓冲区
+
+    if (outputIterator == clientOutputBuffers_.end()) { // 客户端不存在
+        throw std::runtime_error("TCP client output buffer not found"); // 抛出状态异常
+    }
+
+    outputIterator->second.append(response); // 将响应追加到输出缓冲区
+
+    updateClientEvents(clientFd); // 根据输出缓冲区状态更新EPOLLOUT
+}
+
+void TcpSocketServer::updateClientEvents(int clientFd) { // 更新TCP客户端的epoll关注事件
+    auto outputIterator =
+        clientOutputBuffers_.find(clientFd); // 查找客户端输出缓冲区
+
+    if (outputIterator == clientOutputBuffers_.end()) { // 客户端不存在
+        throw std::runtime_error("TCP client output buffer not found"); // 抛出状态异常
+    }
+
+    std::uint32_t interestedEvents =
+        EPOLLIN | EPOLLRDHUP; // 默认关注可读和对端关闭
+
+    if (!outputIterator->second.empty()) { // 输出缓冲区中存在待发送数据
+        interestedEvents |= EPOLLOUT; // 增加可写事件监听
+    }
+
+    epoll_event clientEvent{}; // 创建并清零客户端事件结构体
+    clientEvent.events = interestedEvents; // 设置需要关注的事件集合
+    clientEvent.data.fd = clientFd; // 保存事件对应的客户端fd
+
+    const int controlResult = ::epoll_ctl( // 修改客户端的epoll配置
+        epollFd_, // 当前epoll实例
+        EPOLL_CTL_MOD, // 修改已经注册的客户端
+        clientFd, // 要修改的客户端fd
+        &clientEvent // 新的事件配置
+    );
+
+    if (controlResult < 0) { // 检查修改是否成功
+        throw std::runtime_error( // 抛出epoll配置异常
+            std::string("modify TCP client events failed: ") + // 添加错误位置
+            std::strerror(errno) // 添加系统错误原因
+        );
+    }
+}
+
+void TcpSocketServer::acceptAvailableClients() { // 接收当前等待队列中的所有TCP客户端
+    while (true) { // 循环接收，直到连接队列暂时为空
+        const int clientFd = ::accept( // 从监听socket接收一个客户端
+            listenFd_, // TCP监听socket
+            nullptr, // 当前不保存客户端IP地址
+            nullptr // 当前不保存客户端地址长度
+        );
+
+        if (clientFd >= 0) { // 非负数表示成功接收到客户端
+            const int currentFlags = ::fcntl( // 读取客户端当前文件状态
+                clientFd, // 当前客户端fd
+                F_GETFL, // 获取文件状态标志
+                0 // F_GETFL不使用该参数
+            );
+
+            if (currentFlags < 0 || // 读取客户端标志失败
+                ::fcntl( // 将客户端设置为非阻塞
+                    clientFd, // 当前客户端fd
+                    F_SETFL, // 修改文件状态标志
+                    currentFlags | O_NONBLOCK // 保留原标志并增加非阻塞
+                ) < 0) {
+                ::close(clientFd); // 设置失败时关闭客户端fd
+                throw std::runtime_error("set TCP client nonblocking failed"); // 抛出异常
+            }
+
+            epoll_event clientEvent{}; // 创建并清零客户端事件配置
+            clientEvent.events = EPOLLIN | EPOLLRDHUP; // 监听可读和对端关闭
+            clientEvent.data.fd = clientFd; // 保存当前客户端fd
+
+            if (::epoll_ctl( // 将客户端加入epoll
+                    epollFd_, // 当前epoll实例
+                    EPOLL_CTL_ADD, // 添加新的客户端fd
+                    clientFd, // 要加入的客户端
+                    &clientEvent // 客户端事件配置
+                ) < 0) {
+                ::close(clientFd); // 注册失败时关闭客户端fd
+                throw std::runtime_error("add TCP client to epoll failed"); // 抛出异常
+            }
+
+            clientInputBuffers_.emplace( // 为客户端创建输入缓冲区
+                clientFd, // 使用客户端fd作为键
+                std::string{} // 初始内容为空
+            );
+
+            clientOutputBuffers_.emplace( // 为客户端创建输出缓冲区
+                clientFd, // 使用客户端fd作为键
+                std::string{} // 初始内容为空
+            );
+
+            continue; // 当前客户端处理完成，继续接收下一个客户端
+        }
+
+        const int acceptError = errno; // 保存accept失败时的错误码
+
+        if (acceptError == EINTR) { // accept被信号中断
+            continue; // 重新尝试接收
+        }
+
+        if (acceptError == EAGAIN || // 非阻塞队列中暂时没有更多连接
+            acceptError == EWOULDBLOCK) {
+            return; // 本轮客户端已经全部接收完成
+        }
+
+        throw std::runtime_error( // 处理真正的accept错误
+            std::string("TCP accept failed: ") + // 添加错误位置
+            std::strerror(acceptError) // 添加系统错误原因
+        );
+    }
+}
+
+void TcpSocketServer::closeClient(int clientFd) { // 关闭并清理一个TCP客户端
+    if (epollFd_ >= 0) { // 检查epoll实例是否仍然有效
+        ::epoll_ctl( // 从epoll监听集合中删除客户端
+            epollFd_, // 当前epoll实例
+            EPOLL_CTL_DEL, // 删除操作
+            clientFd, // 要删除的客户端fd
+            nullptr // 删除操作不需要事件配置
+        );
+    }
+
+    ::close(clientFd); // 关闭客户端文件描述符
+
+    clientInputBuffers_.erase(clientFd); // 删除客户端输入缓冲区
+
+    clientOutputBuffers_.erase(clientFd); // 删除客户端输出缓冲区
+}
+
+void TcpSocketServer::serve(CommandProcessor &processor) { // 启动TCP服务器事件循环
+    std::array<epoll_event, 64> readyEvents{}; // 保存epoll返回的就绪事件
+
+    while (true) { // 持续处理TCP连接和客户端事件
+        const int readyCount = ::epoll_wait( // 等待文件描述符事件
+            epollFd_, // 当前epoll实例
+            readyEvents.data(), // 就绪事件数组
+            static_cast<int>(readyEvents.size()), // 数组最大容量
+            -1 // 无限等待
+        );
+
+        if (readyCount < 0) { // epoll_wait调用失败
+            if (errno == EINTR) { // 被信号中断
+                continue; // 重新等待
+            }
+
+            throw std::runtime_error( // 抛出真正的epoll错误
+                std::string("TCP epoll_wait failed: ") +
+                std::strerror(errno)
+            );
+        }
+
+        for (int index = 0; index < readyCount; ++index) { // 遍历所有就绪事件
+            const epoll_event &event = // 取得当前事件
+                readyEvents[static_cast<std::size_t>(index)];
+
+            const int fileDescriptor = event.data.fd; // 取得事件对应的fd
+            const std::uint32_t eventFlags = event.events; // 取得事件标志
+
+            if (fileDescriptor == listenFd_) { // 当前事件来自TCP监听socket
+                if ((eventFlags & (EPOLLERR | EPOLLHUP)) != 0U) { // 监听socket发生错误
+                    throw std::runtime_error("TCP listening socket failed"); // 终止服务器
+                }
+
+                if ((eventFlags & EPOLLIN) != 0U) { // 有客户端等待连接
+                    acceptAvailableClients(); // 接收并注册所有等待中的客户端
+                }
+
+                continue; // 监听fd处理结束，不能进入客户端处理逻辑
+            }
+
+            bool keepClientOpen = true; // 默认认为客户端连接仍然有效
+
+            if ((eventFlags & EPOLLIN) != 0U) { // 客户端存在可读取数据
+                keepClientOpen = handleClientReadable( // 读取并处理客户端请求
+                    fileDescriptor, // 当前客户端fd
+                    processor // 业务命令处理器
+                );
+            }
+
+            if (keepClientOpen &&
+                (eventFlags & EPOLLOUT) != 0U) { // 客户端当前可以发送数据
+                keepClientOpen = handleClientWritable( // 发送输出缓冲区内容
+                    fileDescriptor // 当前客户端fd
+                );
+            }
+
+            const bool connectionClosed = // 判断客户端是否异常或关闭
+                (eventFlags &
+                 (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0U;
+
+            if (!keepClientOpen || connectionClosed) { // 读写失败或连接关闭
+                closeClient(fileDescriptor); // 清理客户端fd和缓冲区
+            }
+        }
+    }
+}
+}
