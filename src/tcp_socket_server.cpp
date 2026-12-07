@@ -11,6 +11,7 @@
 #include <unistd.h> // 提供close
 #include <array> // 使用std::array
 #include <cstdint> // 使用std::uint32_t
+#include <sys/eventfd.h> // 提供eventfd函数
 
 namespace evse { // 项目命名空间开始
 
@@ -133,6 +134,37 @@ TcpSocketServer::TcpSocketServer( // 创建TCP监听服务器
         throw std::runtime_error(message); 
     }
 
+    completionEventFd_=::eventfd(0,EFD_NONBLOCK  | EFD_CLOEXEC);
+    if(completionEventFd_ <0){
+        const std::string message =
+        std::string("create completion event failed: ") +
+        std::strerror(errno);
+        ::close(epollFd_);
+        epollFd_ = -1;
+        ::close(listenFd_);
+        listenFd_ = -1;
+        throw std::runtime_error(message);
+    }
+    epoll_event completionEvent{};
+    completionEvent.events = EPOLLIN;
+    completionEvent.data.fd =completionEventFd_;
+    if(::epoll_ctl(
+        epollFd_,
+        EPOLL_CTL_ADD,
+        completionEventFd_,
+        &completionEvent
+    )<0){
+         const std::string message =
+        std::string("add completion event failed: ") +
+        std::strerror(errno);
+    ::close(completionEventFd_);
+    completionEventFd_ = -1;
+    ::close(epollFd_);
+    epollFd_ = -1;
+    ::close(listenFd_);
+    listenFd_ = -1;
+    throw std::runtime_error(message);
+    }
     epoll_event listenEvent{}; // 创建并清零监听事件结构体
     listenEvent.events = EPOLLIN; // 监听新连接到达事件
     listenEvent.data.fd = listenFd_; // 记录监听socket的fd
@@ -156,21 +188,30 @@ TcpSocketServer::TcpSocketServer( // 创建TCP监听服务器
         throw std::runtime_error(message); 
     }
 }
-TcpSocketServer::~TcpSocketServer() { // 释放TCP服务器拥有的系统资源
-    for(const auto &clientEntry :clientInputBuffers_){
-        clientInputBuffers_.clear();
-        clientOutputBuffers_.clear();
-        if (epollFd_ >= 0) { // 检查epoll实例是否有效
-        ::close(epollFd_); // 关闭epoll文件描述符
-        epollFd_ = -1; // 标记epoll已经关闭
+
+
+TcpSocketServer::~TcpSocketServer() {
+    for (const auto &clientEntry : clientInputBuffers_) {
+        ::close(clientEntry.first);
     }
 
-    if (listenFd_ >= 0) { // 检查TCP监听socket是否有效
-        ::close(listenFd_); // 关闭TCP监听socket
-        listenFd_ = -1; // 标记监听socket已经关闭
+    clientInputBuffers_.clear();
+    clientOutputBuffers_.clear();
+
+    if (completionEventFd_ >= 0) {
+        ::close(completionEventFd_);
+        completionEventFd_ = -1;
     }
+
+    if (epollFd_ >= 0) {
+        ::close(epollFd_);
+        epollFd_ = -1;
     }
-    
+
+    if (listenFd_ >= 0) {
+        ::close(listenFd_);
+        listenFd_ = -1;
+    }
 }
 
 
@@ -226,16 +267,23 @@ bool TcpSocketServer::handleClientReadable( // 处理TCP客户端发送过来的
                     continue; // 继续处理下一条消息
                 }
 
-                std::string responseText =
-                    processor.process(requestText); // 交给业务处理器生成JSON响应
+                workerPool_.submit([this,clientFd,requestText,&processor]{
+                    std::string responseText = processor.process(requestText);
+                    responseText.push_back('\n');
+                    {
+                        std::lock_guard<std::mutex> lock (completedTasksMutex_);
+                        completedTasks_.push(CompletedTask{clientFd,std::move(responseText)});
+                    }
 
-                responseText.push_back('\n'); // 为响应添加协议换行符
+                    const std::uint64_t notification = 1;
+                    const ssize_t bytesWritten =::write(
+                        completionEventFd_,
+                        &notification,
+                        sizeof(notification)
+                    );
+                    (void)bytesWritten;
 
-                queueResponse(
-                    clientFd,
-                    std::move(responseText)
-                ); // 将响应放入输出缓冲区
-            }
+                });
 
             continue; // 继续读取当前客户端剩余数据
         }
@@ -257,6 +305,7 @@ bool TcpSocketServer::handleClientReadable( // 处理TCP客户端发送过来的
 
         return false; // 其他读取错误表示连接不可继续使用
     }
+}
 }
 
 
@@ -476,6 +525,39 @@ void TcpSocketServer::serve(CommandProcessor &processor) { // 启动TCP服务器
 
             const int fileDescriptor = event.data.fd; // 取得事件对应的fd
             const std::uint32_t eventFlags = event.events; // 取得事件标志
+
+
+            if(fileDescriptor == completionEventFd_){
+                std::uint64_t notificationCount =0;
+                while(::read(
+                    completionEventFd_,
+                    &notificationCount,
+                    sizeof(notificationCount)
+                )>0){
+
+                }
+                while(true){
+                    CompletedTask completedTask{-1,{}};
+                    {
+                        std::lock_guard<std::mutex> lock(completedTasksMutex_);
+                        if(completedTasks_.empty()){
+                            break;
+                        }
+                        completedTask = std::move(completedTasks_.front());
+                        completedTasks_.pop();
+                    }
+                    if(clientOutputBuffers_.find(completedTask.clientFd) == 
+                clientOutputBuffers_.end()){
+                    continue;
+                }
+                queueResponse(
+                    completedTask.clientFd,
+                    std::move(completedTask.response)
+                );
+                }
+                continue;
+            }
+   
 
             if (fileDescriptor == listenFd_) { // 当前事件来自TCP监听socket
                 if ((eventFlags & (EPOLLERR | EPOLLHUP)) != 0U) { // 监听socket发生错误
