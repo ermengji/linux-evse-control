@@ -19,6 +19,7 @@ add_library(
     src/unix_socket_server.cpp
     src/sqlite_store.cpp
     src/tcp_socket_server.cpp
+    src/thread_pool.cpp
 
 )
 
@@ -301,4 +302,27 @@ add_test(
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tcp_socket.py
         $<TARGET_FILE:evse_tcp_server>
+)
+
+add_test(
+    NAME tcp_graceful_shutdown
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_tcp_graceful_shutdown.py
+        $<TARGET_FILE:evse_tcp_server>
+)
+add_executable(
+    thread_pool_test
+    tests/thread_pool_test.cpp
+)
+
+target_link_libraries(
+    thread_pool_test
+    PRIVATE
+        charger_core
+)
+
+add_test(
+    NAME thread_pool_core
+    COMMAND thread_pool_test
 )

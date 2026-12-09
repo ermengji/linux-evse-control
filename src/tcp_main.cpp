@@ -6,10 +6,28 @@
 
 #include <iostream> // 使用标准输入输出
 
-
+#include <csignal>
+#include <stdexcept>
+#include <unistd.h>
 int main() { // TCP服务器程序入口
     try { // 捕获启动和运行期间的异常
         evse::SqliteStore store("tcp-charging.db"); // 创建TCP服务器使用的数据库
+
+        sigset_t signalMask{}; // 创建信号集合
+
+::sigemptyset(&signalMask); // 清空信号集合
+
+::sigaddset(&signalMask, SIGINT); // 加入Ctrl+C信号
+
+::sigaddset(&signalMask, SIGTERM); // 加入终止信号
+
+if (::sigprocmask(
+        SIG_BLOCK,
+        &signalMask,
+        nullptr
+    ) < 0) {
+    throw std::runtime_error("block TCP signals failed");
+}
 
         evse::CommandProcessor processor(1, &store); // 创建命令处理器并注入数据库
 

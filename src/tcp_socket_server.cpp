@@ -180,23 +180,23 @@ if (signalFd_ < 0) {
         throw std::runtime_error(message);
     }
 
-    epoll_event signalEvent{}; // 创建信号事件结构体
+    epoll_event signalEvent{}; 
 
-signalEvent.events = EPOLLIN; // 信号fd有信号数据时触发可读事件
+signalEvent.events = EPOLLIN; 
 
-signalEvent.data.fd = signalFd_; // 保存信号fd
+signalEvent.data.fd = signalFd_; 
 
 if (::epoll_ctl(
-        epollFd_, // 当前epoll实例
-        EPOLL_CTL_ADD, // 添加监听对象
-        signalFd_, // 要监听的信号fd
-        &signalEvent // 事件配置
+        epollFd_, 
+        EPOLL_CTL_ADD, 
+        signalFd_, 
+        &signalEvent 
     ) < 0) {
     const std::string message =
         std::string("add TCP signal fd failed: ") +
         std::strerror(errno);
 
-    ::close(signalFd_); // 注册失败时关闭signal fd
+    ::close(signalFd_); 
     signalFd_ = -1;
 
     throw std::runtime_error(message);
@@ -222,15 +222,15 @@ if (::epoll_ctl(
     listenFd_ = -1;
     throw std::runtime_error(message);
     }
-    epoll_event listenEvent{}; // 创建并清零监听事件结构体
-    listenEvent.events = EPOLLIN; // 监听新连接到达事件
-    listenEvent.data.fd = listenFd_; // 记录监听socket的fd
+    epoll_event listenEvent{}; 
+    listenEvent.events = EPOLLIN; 
+    listenEvent.data.fd = listenFd_; 
 
-    if (::epoll_ctl( // 将TCP监听socket加入epoll
-            epollFd_, // 当前epoll实例
-            EPOLL_CTL_ADD, // 添加fd
-            listenFd_, // 要监听的TCP监听fd
-            &listenEvent // 事件配置
+    if (::epoll_ctl( 
+            epollFd_, 
+            EPOLL_CTL_ADD, 
+            listenFd_, 
+            &listenEvent
         ) < 0) { 
         const std::string message = 
             std::string("add TCP listen socket to epoll failed: ") + 
