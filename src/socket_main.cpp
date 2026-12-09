@@ -1,12 +1,14 @@
 #include "command_processor.h" // 引入完整JSON业务处理器
 #include "unix_socket_server.h" // 引入Unix Socket服务器
+#include "sqlite_store.h"
 
 #include <exception> // 使用std::exception捕获启动和运行异常
 #include <iostream> // 使用标准输出和标准错误输出
 
 int main() { // Socket服务器程序入口
     try { // 捕获服务器启动和运行期间的异常
-        evse::CommandProcessor processor(1); // 创建管理1号充电枪的业务处理器
+        evse::SqliteStore store ("charging.db");
+        evse::CommandProcessor processor(1,&store);
 
         evse::UnixSocketServer server( // 创建Unix Socket服务器
             "/tmp/linux-evse-control.sock" // 指定客户端连接使用的Socket路径

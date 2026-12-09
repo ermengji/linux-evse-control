@@ -1,9 +1,14 @@
 #include "command_processor.h"
 #include <optional>
+#include "sqlite_store.h"
 namespace evse{
-    CommandProcessor::CommandProcessor(int gunId):controller_(gunId){
-
-    };
+    CommandProcessor::CommandProcessor(
+        int gunId,
+        SqliteStore *store
+    )
+    : controller_(gunId,store){
+        
+    }
 
     std::string CommandProcessor::process(std::string_view requestText){
         const CommandDecodeResult decoded = codec_.decode(requestText);

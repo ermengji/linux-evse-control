@@ -4,9 +4,15 @@
 #include <string_view>
 
 namespace evse{
+   class  SqliteStore;
+  
+
     class CommandProcessor {
         public:
-        explicit CommandProcessor(int gunId);
+        explicit CommandProcessor(
+            int gunId,
+            SqliteStore *store = nullptr
+        );
         std::string process(std::string_view requestText);
         const ChargerSnapshot & snapshot() const noexcept;
         private:
