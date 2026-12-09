@@ -6,6 +6,8 @@
 #include <queue> // 提供std::queue
 #include <string> // 提供std::string
 #include "thread_pool.h" // 引入线程池
+#include <csignal>
+#include <sys/types.h>
 namespace evse{
 
 struct CompletedTask { // 保存worker完成的业务结果
@@ -47,6 +49,7 @@ struct CompletedTask { // 保存worker完成的业务结果
     std::string address_;
     std::unordered_map<int,std::string> clientInputBuffers_;
     std::unordered_map<int,std::string> clientOutputBuffers_;
+    int signalFd_{-1};
     int port_{0};
     int listenFd_{-1};
     int epollFd_{-1};

@@ -12,7 +12,8 @@
 #include <array> // 使用std::array
 #include <cstdint> // 使用std::uint32_t
 #include <sys/eventfd.h> // 提供eventfd函数
-
+#include <signal.h>
+#include <sys/signalfd.h>
 namespace evse { // 项目命名空间开始
 
 TcpSocketServer::TcpSocketServer( // 创建TCP监听服务器
@@ -123,6 +124,7 @@ TcpSocketServer::TcpSocketServer( // 创建TCP监听服务器
 
     epollFd_ = ::epoll_create1(EPOLL_CLOEXEC); // 创建epoll实例
 
+
     if (epollFd_ < 0) { 
         const std::string message = 
             std::string("create TCP epoll failed: ") +
@@ -133,6 +135,38 @@ TcpSocketServer::TcpSocketServer( // 创建TCP监听服务器
 
         throw std::runtime_error(message); 
     }
+
+    sigset_t signalMask{}; // 创建信号集合
+
+    ::sigemptyset(&signalMask); // 清空信号集合
+
+    ::sigaddset(&signalMask, SIGINT); // 监听Ctrl+C信号
+
+    ::sigaddset(&signalMask, SIGTERM); // 监听终止信号
+
+if (::sigprocmask(
+        SIG_BLOCK,
+        &signalMask,
+        nullptr
+    ) < 0) {
+    throw std::runtime_error(
+        std::string("block TCP signals failed: ") +
+        std::strerror(errno)
+    );
+}
+
+signalFd_ = ::signalfd(
+    -1,
+    &signalMask,
+    SFD_NONBLOCK | SFD_CLOEXEC
+);
+
+if (signalFd_ < 0) {
+    throw std::runtime_error(
+        std::string("create TCP signal fd failed: ") +
+        std::strerror(errno)
+    );
+}
 
     completionEventFd_=::eventfd(0,EFD_NONBLOCK  | EFD_CLOEXEC);
     if(completionEventFd_ <0){
@@ -145,6 +179,29 @@ TcpSocketServer::TcpSocketServer( // 创建TCP监听服务器
         listenFd_ = -1;
         throw std::runtime_error(message);
     }
+
+    epoll_event signalEvent{}; // 创建信号事件结构体
+
+signalEvent.events = EPOLLIN; // 信号fd有信号数据时触发可读事件
+
+signalEvent.data.fd = signalFd_; // 保存信号fd
+
+if (::epoll_ctl(
+        epollFd_, // 当前epoll实例
+        EPOLL_CTL_ADD, // 添加监听对象
+        signalFd_, // 要监听的信号fd
+        &signalEvent // 事件配置
+    ) < 0) {
+    const std::string message =
+        std::string("add TCP signal fd failed: ") +
+        std::strerror(errno);
+
+    ::close(signalFd_); // 注册失败时关闭signal fd
+    signalFd_ = -1;
+
+    throw std::runtime_error(message);
+}
+
     epoll_event completionEvent{};
     completionEvent.events = EPOLLIN;
     completionEvent.data.fd =completionEventFd_;
@@ -197,6 +254,11 @@ TcpSocketServer::~TcpSocketServer() {
 
     clientInputBuffers_.clear();
     clientOutputBuffers_.clear();
+
+if (signalFd_ >= 0) { // 判断signal fd是否有效
+    ::close(signalFd_); // 关闭signal fd
+    signalFd_ = -1; // 标记为已关闭
+}
 
     if (completionEventFd_ >= 0) {
         ::close(completionEventFd_);
@@ -523,8 +585,9 @@ void TcpSocketServer::closeClient(int clientFd) { // 关闭并清理一个TCP客
 
 void TcpSocketServer::serve(CommandProcessor &processor) { // 启动TCP服务器事件循环
     std::array<epoll_event, 64> readyEvents{}; // 保存epoll返回的就绪事件
+    bool running = true;
 
-    while (true) { // 持续处理TCP连接和客户端事件
+    while (running) { // 持续处理TCP连接和客户端事件
         const int readyCount = ::epoll_wait( // 等待文件描述符事件
             epollFd_, // 当前epoll实例
             readyEvents.data(), // 就绪事件数组
@@ -549,6 +612,21 @@ void TcpSocketServer::serve(CommandProcessor &processor) { // 启动TCP服务器
 
             const int fileDescriptor = event.data.fd; // 取得事件对应的fd
             const std::uint32_t eventFlags = event.events; // 取得事件标志
+
+            if (fileDescriptor == signalFd_) { // 判断当前事件是否来自信号fd
+    signalfd_siginfo signalInfo{}; // 保存信号信息
+
+    while (::read(
+               signalFd_, // 要读取的信号fd
+               &signalInfo, // 保存信号内容
+               sizeof(signalInfo) // 必须读取完整结构体
+           ) == sizeof(signalInfo)) {
+    }
+
+    running = false; // 通知外层循环准备退出
+
+    continue; // 不把signal fd当作客户端处理
+}
 
 
 if (fileDescriptor == completionEventFd_) {
