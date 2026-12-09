@@ -326,3 +326,11 @@ add_test(
     NAME thread_pool_core
     COMMAND thread_pool_test
 )
+
+add_test(
+    NAME tcp_request_limit
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_tcp_limits.py
+        $<TARGET_FILE:evse_tcp_server>
+)
